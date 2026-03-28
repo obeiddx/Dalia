@@ -23,12 +23,16 @@
 #   where T_A = total branch-length where A is present WITHOUT B,
 #         T_B = total branch-length where B is present WITHOUT A.
 #
-#   Epistatic fitness effect:
-#     EC = log((N_actual + ψ) / (E(AB) + ψ))
+#   Epistatic contribution (delta_fitness_c in output):
+#     EC = log((N_actual + psi) / (E(AB) + psi))
+#
+#   Because E(AB) encodes the independent-rate expectation (rho_B*T_A + rho_A*T_B),
+#   the log-ratio directly measures deviation from independence — this IS the
+#   epistatic signal. No separate f_A + f_B subtraction is needed.
 #
 #   EC > 0 → synergistic (pair favored beyond neutral expectation)
 #   EC < 0 → antagonistic (pair disfavored)
-#   EC ≈ 0 → independent (consistent with neutral co-occurrence)
+#   EC ~ 0 → independent (consistent with neutral co-occurrence)
 #
 # RATE COMPUTATION (4-fold degenerate neutral model):
 #   Synonymous mutations at 4-fold degenerate (4FD) sites provide the
@@ -130,19 +134,29 @@
 #   │ exclude flag + reversion removal.   │                                     │
 #   └─────────────────────────────────────┴─────────────────────────────────────┘
 #
-# KNOWN LIMITATIONS (BFS string-identity tracking):
-#   The BFS tracks mutations by their full string (e.g., "A100G"), not by
-#   per-site allele state. This causes two related artifacts at multi-hit sites:
-#   1. Same-site pairs: Sequential substitutions (A100G → G100T) are recorded
-#      as co-occurring mutations when they actually replace each other.
-#      Flagged via pair_flag column; p_adj = NA for these pairs.
-#   2. Back-mutation masking: A→G→A→G at one site causes the BFS setdiff to
-#      drop the re-emergence as "convergent" when it is a true independent
-#      event. This undercounts N_actual and inflates active_len for the
-#      affected mutation. Requires ≥3 hits at one site on one root-to-tip
-#      path — negligible under the rare-event assumption (probability ∝ (ρL)³).
-#   Both arise from the same root cause and would be resolved by per-site
-#   allele tracking in the BFS (not implemented; see Section 8 comments).
+# GENOTYPE-AWARE BFS (Section 8):
+#   The BFS now tracks per-site allele state via site_state and site_mut_map.
+#   This resolves multi-hit artifacts:
+#   - When a second mutation hits the same site (e.g., A100G then G100T),
+#     the old mutation ("A100G") is deactivated and stops accumulating T_A.
+#   - from_allele is validated against the reconstructed genotype state,
+#     catching inconsistencies that pre-BFS reversion filtering cannot see.
+#   Remaining limitation:
+#   - Same-site pairs are still flagged (pair_flag = "same_site", p_adj = NA)
+#     because sequential substitutions at one position cannot truly co-exist
+#     in a haploid genome, even though the BFS handles them correctly.
+#
+# STATISTICAL ASSUMPTIONS:
+#   The Poisson model assumes mutations arise independently. Phylogenetic
+#   structure can cause overdispersion (Var(N) > E(N)). A dispersion
+#   diagnostic is reported in Section 14 — if dispersion >> 1, consider
+#   negative binomial or permutation-based alternatives.
+#
+# EMERGENCE RELIABILITY:
+#   Pairs where either mutation emerged only once (min_emergences < 2) are
+#   flagged via emergence_reliable = FALSE. A single phylogenetic event
+#   provides no replication — statistical results for these pairs should
+#   be interpreted with caution.
 # =============================================================================
 library(Biostrings)
 library(tidyverse)
@@ -160,6 +174,7 @@ get_param <- function(name, default = NULL) {
 }
 null_model              <- get_param("null_model", "node")  # NOTE: reserved for future use (not used in K=2)
 fitness_pseudocount     <- get_param("fitness_pseudocount", 0.5)
+E_AB_FLOOR              <- get_param("e_ab_floor", 1e-6)  # minimum E_AB for Poisson test (prevents p=0 false positives)
 sites_to_exclude_param  <- snakemake@params[["sites_to_exclude"]]
 site_include_range      <- snakemake@params[["site_include_range"]]
 exclude_ref_to_founder  <- snakemake@params[["exclude_ref_to_founder_muts"]]
@@ -373,8 +388,9 @@ for (.i in seq_len(nrow(translated_clean))) {
   .aa_part <- vapply(.aas, function(.a) {
     if (grepl(":", .a, fixed = TRUE)) strsplit(.a, ":", fixed = TRUE)[[1]][2] else .a
   }, character(1))
-  .syno <- nchar(.aa_part) >= 2L &
-    substr(.aa_part, 1L, 1L) == substr(.aa_part, nchar(.aa_part), nchar(.aa_part))
+  .aa_part_upper <- toupper(.aa_part)
+  .syno <- nchar(.aa_part_upper) >= 2L &
+    substr(.aa_part_upper, 1L, 1L) == substr(.aa_part_upper, nchar(.aa_part_upper), nchar(.aa_part_upper))
   syno_rows[[.i]] <- data.frame(
     nt_mutation = .nts[.valid],
     synonymous  = .syno[.valid],
@@ -473,8 +489,17 @@ if (!is.null(nt_mut_csv) && file.exists(nt_mut_csv)) {
 
   sample_rows <- nt_mutations_csv$nt_mutations[!is.na(nt_mutations_csv$nt_mutations) &
                                                  nchar(nt_mutations_csv$nt_mutations) > 10]
-  delimiter_nt <- if (length(sample_rows) > 0 &&
-                      any(grepl(";", sample_rows[1:min(50, length(sample_rows))]))) ";" else ","
+  n_sample <- min(500L, length(sample_rows))
+  if (n_sample > 0) {
+    n_semi  <- sum(grepl(";", sample_rows[seq_len(n_sample)], fixed = TRUE))
+    n_comma <- sum(grepl(",", sample_rows[seq_len(n_sample)], fixed = TRUE))
+    delimiter_nt <- if (n_semi > n_comma) ";" else ","
+    cat(sprintf("  Delimiter detection: semicolons in %d/%d rows, commas in %d/%d rows -> using '%s'\n",
+                n_semi, n_sample, n_comma, n_sample, delimiter_nt))
+  } else {
+    delimiter_nt <- ","
+    cat("  WARNING: No valid sample rows for delimiter detection, defaulting to ','\n")
+  }
 
   coding_set_per_node <- setNames(
     node_mutations_all$coding_list,
@@ -546,6 +571,7 @@ if (n_tips < min_clade_samples) {
                   "rho_A", "rho_B", "E_AB", "N_A_to_AB", "N_B_to_AB", "N_actual",
                   "delta_fitness_c", "p_value", "p_adj", "epistasis_direction",
                   "n_emergences_A", "n_emergences_B", "min_emergences",
+                  "emergence_reliable",
                   "site1", "site2", "distance", "same_site", "pair_flag",
                   "frac_A", "frac_B", "min_frac", "pair_quality")
   fwrite(setNames(data.table(matrix(nrow = 0, ncol = length(empty_cols))), empty_cols), output_csv)
@@ -584,27 +610,122 @@ while (head_ptr <= tail_ptr) {
   if (!is.null(kids)) for (k in kids) { tail_ptr <- tail_ptr + 1L; bfs_order[tail_ptr] <- k }
 }
 # =============================================================================
-# SECTION 8: BFS genotype reconstruction (BEFORE rate computation)
+# SECTION 8: BFS genotype reconstruction (reversion-aware, BEFORE rate computation)
 # =============================================================================
-cat("\n=== BFS genotype reconstruction ===\n")
+# Tracks per-node genotype state AND which mutation string is active at each
+# site via site_mut_map. When a second mutation hits the same site (multi-hit),
+# the previous mutation is removed from active_set so it stops accumulating
+# branch length. This correctly handles:
+#   - Reversions to founder (site removed from state entirely)
+#   - Multi-hit non-reversions (A->G->T: "A100G" deactivated, "G100T" added)
+#   - Triple-hits and beyond (always knows which string to remove)
+#
+# NOTE on reversion handling: Reversions are removed from pair_muts pre-BFS
+# (Section 5). The genotype-aware BFS here provides a SECOND layer of
+# validation by checking from_allele against the reconstructed genotype state.
+# If a mutation's from_allele doesn't match the current state (e.g., due to
+# an upstream multi-hit that the pre-BFS filter couldn't see), it is dropped
+# as genotype-inconsistent. This two-layer approach is conservative: pre-BFS
+# removes obvious reversions, BFS catches state-dependent inconsistencies.
+# =============================================================================
+cat("\n=== BFS genotype reconstruction (reversion-aware) ===\n")
+t_bfs <- proc.time()["elapsed"]
+
+parse_single_mut <- function(m) {
+  list(
+    from = substr(m, 1L, 1L),
+    site = as.integer(substr(m, 2L, nchar(m) - 1L)),
+    to   = substr(m, nchar(m), nchar(m))
+  )
+}
+
 inherited_set <- vector("list", n_nodes)
 active_set    <- vector("list", n_nodes)
+site_state    <- vector("list", n_nodes)   # site_key -> current allele
+site_mut_map  <- vector("list", n_nodes)   # site_key -> active mutation string
+
 inherited_set[[root_idx]] <- character(0)
 active_set[[root_idx]]    <- character(0)
-# BFS genotype reconstruction: root→tips
+site_state[[root_idx]]    <- character(0)
+site_mut_map[[root_idx]]  <- character(0)
+
+n_genotype_inconsistent <- 0L
+n_multi_hit_deactivated <- 0L
+
 if (tail_ptr >= 2L) {
   for (idx in seq.int(2L, tail_ptr)) {
-    node <- bfs_order[idx]; p <- parent_of[node]; nname <- node_names[node]
-    raw_gains <- if (nname %in% names(branch_muts_pair)) branch_muts_pair[[nname]] else character(0)
+    node <- bfs_order[idx]
+    p <- parent_of[node]
+    nname <- node_names[node]
+
+    raw_pair <- if (nname %in% names(branch_muts_pair)) branch_muts_pair[[nname]] else character(0)
+    current_state  <- site_state[[p]]
+    current_active <- active_set[[p]]
+    current_map    <- site_mut_map[[p]]
+
+    valid_pair <- character(0)
+    if (length(raw_pair) > 0) {
+      for (m in raw_pair) {
+        pm <- parse_single_mut(m)
+        site_key <- as.character(pm$site)
+        current_al <- if (site_key %in% names(current_state)) {
+          current_state[[site_key]]
+        } else {
+          founder_alleles[pm$site]
+        }
+
+        if (pm$from == current_al) {
+          valid_pair <- c(valid_pair, m)
+
+          # Multi-hit: deactivate old mutation at this site
+          if (site_key %in% names(current_map)) {
+            old_mut <- current_map[[site_key]]
+            current_active <- setdiff(current_active, old_mut)
+            current_map <- current_map[names(current_map) != site_key]
+            n_multi_hit_deactivated <- n_multi_hit_deactivated + 1L
+          }
+
+          # Update genotype state
+          if (pm$to == founder_alleles[pm$site]) {
+            # Reverted to founder — remove site from state, no map entry
+            current_state <- current_state[names(current_state) != site_key]
+          } else {
+            # New non-founder allele — update state and map
+            current_state[[site_key]] <- pm$to
+            current_map[[site_key]] <- m
+          }
+        } else {
+          n_genotype_inconsistent <- n_genotype_inconsistent + 1L
+        }
+      }
+    }
+
+    site_state[[node]]   <- current_state
+    site_mut_map[[node]] <- current_map
     inherited_set[[node]] <- active_set[[p]]
-    gains <- setdiff(raw_gains, active_set[[p]])
+
+    # Gains: valid mutations not already in the (possibly reduced) parent active set
+    gains <- setdiff(valid_pair, current_active)
     branch_muts_pair[[nname]] <- gains
-    active_set[[node]] <- union(active_set[[p]], gains)
+
+    # Active set: parent's (minus deactivated) plus new gains
+    active_set[[node]] <- union(current_active, gains)
   }
 }
+
+cat(sprintf("Genotype-inconsistent removed: %d\n", n_genotype_inconsistent))
+cat(sprintf("Multi-hit deactivations:       %d\n", n_multi_hit_deactivated))
+rm(site_state, site_mut_map); gc()
+
 # --- Branch lengths: use PRE-BFS (original UShER branch lengths, excluding reversions) ---
-# BFS setdiff is for GENOTYPE TRACKING only (active_set, inherited_set, gains).
-# branch_len_clean = branch_pair_counts (pre-BFS, reversions already excluded).
+# DESIGN NOTE (Issue #1): Branch lengths are intentionally pre-BFS to match the
+# single-mutation pipeline. BFS only affects genotype tracking (active_set,
+# inherited_set, formation events). Pre-BFS branch_len_clean measures total
+# evolutionary activity on each branch. M_xy, L_total, rho_xy, T_A, T_B all
+# use these pre-BFS lengths — fully self-consistent. Formation events (N) use
+# post-BFS gains to avoid double-counting convergent mutations. The result is
+# that E_AB may be slightly conservative (inflated T_A for mutations with
+# convergent appearances), which is preferable to anti-conservative bias.
 branch_len_clean <- branch_pair_counts
 # Count convergent removals for logging (genotype tracking only)
 n_convergent_removed <- 0L
@@ -616,6 +737,10 @@ for (i in seq_len(nrow(tree$edge))) {
     n_convergent_removed <- n_convergent_removed + as.integer(pre_bfs_len - post_bfs_len)
   }
 }
+n_true_convergent <- n_convergent_removed - n_genotype_inconsistent
+cat(sprintf("BFS removals: %d (convergent: %d, genotype-inconsistent: %d)\n",
+            n_convergent_removed, n_true_convergent, n_genotype_inconsistent))
+cat(sprintf("BFS time: %.0fs\n", proc.time()["elapsed"] - t_bfs))
 subtree_len <- numeric(n_nodes)
 if (tail_ptr >= 1L) {
   for (idx in seq.int(tail_ptr, 1L)) {
@@ -676,6 +801,7 @@ if (n_distinct_muts < 2) {
     N_actual = numeric(0), delta_fitness_c = numeric(0),
     p_value = numeric(0), p_adj = numeric(0), epistasis_direction = character(0),
     n_emergences_A = integer(0), n_emergences_B = integer(0), min_emergences = integer(0),
+    emergence_reliable = logical(0),
     site1 = integer(0), site2 = integer(0), distance = integer(0), same_site = logical(0),
     pair_flag = character(0),
     frac_A = numeric(0), frac_B = numeric(0), min_frac = numeric(0),
@@ -727,7 +853,16 @@ env_N_B_to_AB <- new.env(hash = TRUE, parent = emptyenv(), size = est_pairs)
 get0_num <- function(env, key) { v <- get0(key, envir = env); if (is.null(v)) 0 else v }
 add_to_env <- function(env, key, val) { assign(key, get0_num(env, key) + val, envir = env) }
 total_formation_events <- 0
+max_inner_product <- 0L       # track worst-case inner loop size (issue #12)
+n_large_inner <- 0L           # count nodes with gained*inherited > 10000
 pb_interval <- max(1L, tail_ptr %/% 10L)
+
+# Memory estimate for active_set/inherited_set (issue #11)
+est_mem_mb <- as.numeric(object.size(active_set)) / 1e6 + as.numeric(object.size(inherited_set)) / 1e6
+if (est_mem_mb > 500) {
+  cat(sprintf("WARNING: active_set + inherited_set using %.0f MB — consider on-the-fly computation for larger trees\n", est_mem_mb))
+}
+
 for (idx in seq_len(tail_ptr)) {
   node <- bfs_order[idx]; nname <- node_names[node]
   tb <- branch_len_clean[nname]; st <- subtree_len[node]
@@ -737,6 +872,10 @@ for (idx in seq_len(tail_ptr)) {
   if (length(act) > 0 && tb > 0) active_len[act] <- active_len[act] + tb
 
   if (length(gained) > 0 && length(inh) > 0 && st > 0) {
+    inner_product <- as.numeric(length(gained)) * length(inh)
+    if (inner_product > max_inner_product) max_inner_product <- inner_product
+    if (inner_product > 10000) n_large_inner <- n_large_inner + 1L
+
     for (G in gained) {
       for (I in inh) {
         if (I == G) next
@@ -749,6 +888,10 @@ for (idx in seq_len(tail_ptr)) {
     }
   }
   if (idx %% pb_interval == 0) cat(sprintf("  Progress: %d / %d nodes\n", idx, tail_ptr))
+}
+cat(sprintf("Max inner loop product (gained x inherited): %.0f\n", max_inner_product))
+if (n_large_inner > 0) {
+  cat(sprintf("WARNING: %d nodes had gained*inherited > 10000 — may cause slowdowns in pathological cases\n", n_large_inner))
 }
 # --- Pre-compute emergence counts (needed per chunk) ---
 emergence_counts <- integer(n_distinct_muts)
@@ -818,10 +961,14 @@ cat(sprintf("Processing in chunks of %d mutations\n", pair_chunk_size))
 # Collectors for BH correction across all chunks
 all_p_values  <- numeric(0)
 all_same_site <- logical(0)
+all_E_AB      <- numeric(0)   # for overdispersion diagnostic (issue #4)
+all_N_actual  <- numeric(0)   # for overdispersion diagnostic (issue #4)
 chunk_files   <- character(0)
 tmp_dir       <- tempdir()
 total_formation_check <- 0
 n_chunk <- 0L
+n_neg_T_A <- 0L               # diagnostic counter for T_A < 0 (issue #7)
+n_neg_T_B <- 0L
 for (chunk_start in seq(1L, n_distinct_muts - 1L, by = pair_chunk_size)) {
   chunk_end <- min(chunk_start + pair_chunk_size - 1L, n_distinct_muts - 1L)
   n_chunk <- n_chunk + 1L
@@ -846,9 +993,14 @@ for (chunk_start in seq(1L, n_distinct_muts - 1L, by = pair_chunk_size)) {
   chunk_dt <- merge(chunk_dt, coexist_dt, by = "pair_key", all.x = TRUE)
   chunk_dt[is.na(coexist), coexist := 0]
 
-  # T_A, T_B, rho, E_AB
-  chunk_dt[, T_A  := pmax(0, active_len[m1_idx] - coexist)]
-  chunk_dt[, T_B  := pmax(0, active_len[m2_idx] - coexist)]
+  # T_A, T_B, rho, E_AB — with negativity diagnostic (issue #7)
+  chunk_dt[, T_A_raw := active_len[m1_idx] - coexist]
+  chunk_dt[, T_B_raw := active_len[m2_idx] - coexist]
+  n_neg_T_A <<- n_neg_T_A + sum(chunk_dt$T_A_raw < -1e-6)
+  n_neg_T_B <<- n_neg_T_B + sum(chunk_dt$T_B_raw < -1e-6)
+  chunk_dt[, T_A  := pmax(0, T_A_raw)]
+  chunk_dt[, T_B  := pmax(0, T_B_raw)]
+  chunk_dt[, c("T_A_raw", "T_B_raw") := NULL]
   chunk_dt[, rho_A := rho_lookup[mutation1]]
   chunk_dt[, rho_B := rho_lookup[mutation2]]
   chunk_dt[, E_AB  := rho_B * T_A + rho_A * T_B]
@@ -861,7 +1013,12 @@ for (chunk_start in seq(1L, n_distinct_muts - 1L, by = pair_chunk_size)) {
   chunk_dt[, N_actual := N_A_to_AB + N_B_to_AB]
   total_formation_check <- total_formation_check + sum(chunk_dt$N_actual)
 
-  # Delta fitness
+  # Delta fitness (EC): log ratio of observed to expected co-occurrence (issue #2)
+  # EC > 0 means the pair is observed more than expected (synergistic)
+  # EC < 0 means the pair is observed less than expected (antagonistic)
+  # EC ~ 0 means consistent with independent occurrence (neutral)
+  # This IS the epistatic contribution: E_AB already encodes the independent
+  # expectation, so log(N/E) directly measures deviation from independence.
   chunk_dt[, delta_fitness_c := log((N_actual + fitness_pseudocount) / (E_AB + fitness_pseudocount))]
 
   # Site info
@@ -879,20 +1036,24 @@ for (chunk_start in seq(1L, n_distinct_muts - 1L, by = pair_chunk_size)) {
   chunk_dt[, n_emergences_B := emergence_counts[m2_idx]]
   chunk_dt[, min_emergences := pmin(n_emergences_A, n_emergences_B)]
 
-  # Poisson test
-  chunk_dt[, p_upper := ifelse(E_AB > 0,
-                               ppois(N_actual - 1L, E_AB, lower.tail = FALSE),
-                               ifelse(N_actual > 0, 0, 1))]
-  chunk_dt[, p_lower := ifelse(E_AB > 0,
-                               ppois(N_actual, E_AB, lower.tail = TRUE),
-                               1)]
+  # Poisson test — E_AB floored at E_AB_FLOOR to prevent p=0 false positives (issue #3)
+  # When E_AB is exactly 0 (both mutations very rare), any N>0 would give p=0.
+  # Flooring ensures the Poisson lambda is always positive, giving finite p-values.
+  chunk_dt[, E_AB_test := pmax(E_AB, E_AB_FLOOR)]
+  chunk_dt[, p_upper := ppois(N_actual - 1L, E_AB_test, lower.tail = FALSE)]
+  chunk_dt[, p_lower := ppois(N_actual, E_AB_test, lower.tail = TRUE)]
   chunk_dt[, p_value := pmin(1, 2 * pmin(p_upper, p_lower))]
   chunk_dt[, epistasis_direction := fcase(
     p_upper < p_lower, "synergistic",
     p_lower < p_upper, "antagonistic",
     default = "neutral"
   )]
-  chunk_dt[, c("p_upper", "p_lower") := NULL]
+  chunk_dt[, c("p_upper", "p_lower", "E_AB_test") := NULL]
+
+  # Emergence reliability flag (issue #8)
+  # Pairs where either mutation emerged only once are unreliable —
+  # a single phylogenetic event provides no replication.
+  chunk_dt[, emergence_reliable := (pmin(emergence_counts[m1_idx], emergence_counts[m2_idx]) >= 2L)]
 
   # Tree-fraction quality
   chunk_dt[, frac_A := T_A / L_total]
@@ -904,9 +1065,15 @@ for (chunk_start in seq(1L, n_distinct_muts - 1L, by = pair_chunk_size)) {
     default           = "trivial"
   )]
 
-  # Collect p_values for BH correction
+  # Collect for BH correction and diagnostics
   all_p_values  <- c(all_p_values, chunk_dt$p_value)
   all_same_site <- c(all_same_site, chunk_dt$same_site)
+  # Collect E_AB and N_actual for non-zero pairs only (overdispersion diagnostic)
+  nz_idx <- which(chunk_dt$N_actual > 0)
+  if (length(nz_idx) > 0) {
+    all_E_AB     <- c(all_E_AB, chunk_dt$E_AB[nz_idx])
+    all_N_actual <- c(all_N_actual, chunk_dt$N_actual[nz_idx])
+  }
 
   # Select output columns and write to temp file
   chunk_out <- chunk_dt[, .(
@@ -914,6 +1081,7 @@ for (chunk_start in seq(1L, n_distinct_muts - 1L, by = pair_chunk_size)) {
     rho_A, rho_B, E_AB, N_A_to_AB, N_B_to_AB, N_actual,
     delta_fitness_c, p_value, epistasis_direction,
     n_emergences_A, n_emergences_B, min_emergences,
+    emergence_reliable,
     site1, site2, distance, same_site, pair_flag,
     frac_A, frac_B, min_frac, pair_quality
   )]
@@ -964,7 +1132,7 @@ for (cf in chunk_files) {
 gc()
 cat(sprintf("Written: %s\n", output_csv))
 # =============================================================================
-# SECTION 14: Validation
+# SECTION 14: Validation & diagnostics
 # =============================================================================
 cat("\n=== Validation ===\n")
 # Check 1: Sum(N_actual) == total_formation_events
@@ -986,17 +1154,84 @@ cat(sprintf("Check 4: same_site pairs in BH = %d, non-same-site = %d, total = %d
             if (n_all_pairs == offset) "OK" else "MISMATCH"))
 # Check 5: Rate consistency
 cat(sprintf("Check 5: T_factor = %.6f\n", T_factor))
+
+# --- Diagnostic: T_A / T_B negativity (issue #7) ---
+cat("\n=== T_A/T_B negativity diagnostic ===\n")
+if (n_neg_T_A > 0 || n_neg_T_B > 0) {
+  cat(sprintf("WARNING: %d pairs had T_A < 0 (clamped to 0)\n", n_neg_T_A))
+  cat(sprintf("WARNING: %d pairs had T_B < 0 (clamped to 0)\n", n_neg_T_B))
+  cat("  This may indicate a bookkeeping inconsistency between active_len and coexist.\n")
+  cat("  Clamping prevents negative expected counts but hides potential issues.\n")
+} else {
+  cat("T_A/T_B negativity check: OK (no pairs clamped)\n")
+}
+
+# --- Diagnostic: Pseudocount vs median E_AB (issue #5) ---
+cat("\n=== Pseudocount diagnostic ===\n")
+if (length(all_E_AB) > 0) {
+  med_E <- median(all_E_AB)
+  cat(sprintf("Pseudocount (psi):   %.4f\n", fitness_pseudocount))
+  cat(sprintf("Median E_AB (N>0):   %.6f\n", med_E))
+  psi_ratio <- fitness_pseudocount / med_E
+  cat(sprintf("psi / median(E_AB):  %.2f\n", psi_ratio))
+  if (psi_ratio > 5) {
+    cat("WARNING: Pseudocount is >5x median E_AB. delta_fitness_c is heavily\n")
+    cat("  regularized toward 0 for most pairs. This compresses the dynamic range\n")
+    cat("  of the fitness metric. Consider reducing psi if sensitivity is needed.\n")
+  } else if (psi_ratio > 1) {
+    cat("NOTE: Pseudocount exceeds median E_AB — moderate regularization active.\n")
+  } else {
+    cat("Pseudocount is below median E_AB — light regularization. OK.\n")
+  }
+} else {
+  cat("No observed pairs (N>0) — skipping pseudocount diagnostic.\n")
+}
+
+# --- Diagnostic: Overdispersion (issue #4) ---
+cat("\n=== Overdispersion diagnostic ===\n")
+if (length(all_E_AB) > 10) {
+  # Under Poisson, Var(N) = E(N). Overdispersion means Var(N) > E(N).
+  # Compute residual variance: if the model is correct, (N - E)^2 / E ~ chi-sq(1)
+  # The dispersion statistic is mean((N - E)^2 / E) — should be ~1 under Poisson.
+  valid_disp <- all_E_AB > 0.01  # only assess for pairs with non-trivial E
+  if (sum(valid_disp) > 10) {
+    residuals_sq <- (all_N_actual[valid_disp] - all_E_AB[valid_disp])^2 / all_E_AB[valid_disp]
+    dispersion <- mean(residuals_sq)
+    cat(sprintf("Pearson dispersion statistic: %.2f (expect ~1 under Poisson)\n", dispersion))
+    cat(sprintf("  Computed over %d pairs with E_AB > 0.01\n", sum(valid_disp)))
+    if (dispersion > 5) {
+      cat("WARNING: Substantial overdispersion detected (dispersion >> 1).\n")
+      cat("  The Poisson model underestimates variance, producing anti-conservative\n")
+      cat("  p-values (too many false positives). Consider:\n")
+      cat("  - Negative binomial or quasi-Poisson model\n")
+      cat("  - Permutation-based null (shuffling mutations on the tree)\n")
+      cat("  - More stringent BH threshold or additional filtering\n")
+    } else if (dispersion > 2) {
+      cat("NOTE: Mild overdispersion. Poisson p-values may be slightly anti-conservative.\n")
+    } else {
+      cat("Dispersion is near 1 — Poisson model appears adequate.\n")
+    }
+  } else {
+    cat("Too few pairs with E_AB > 0.01 for reliable dispersion estimate.\n")
+  }
+} else {
+  cat("Too few observed pairs for overdispersion diagnostic.\n")
+}
+rm(all_E_AB, all_N_actual)
+
 # =============================================================================
 # Summary
 # =============================================================================
-# Re-read a small sample for summary stats (avoid loading entire file)
 cat("\n=== Summary ===\n")
 cat(sprintf("L_total:              %.0f (reversions excluded)\n", L_total))
 cat(sprintf("Distinct mutations:   %d (no reversions)\n", n_distinct_muts))
 cat(sprintf("Reversion mutations removed: %d\n", n_rev_removed))
+cat(sprintf("BFS genotype-inconsistent:   %d\n", n_genotype_inconsistent))
+cat(sprintf("BFS multi-hit deactivated:   %d\n", n_multi_hit_deactivated))
 cat(sprintf("Total pairs:          %.0f\n", n_total_pairs))
 cat(sprintf("Formation events:     %d\n", total_formation_events))
 cat(sprintf("Chunks processed:     %d (chunk_size=%d)\n", n_chunk, pair_chunk_size))
+cat(sprintf("E_AB floor:           %.1e\n", E_AB_FLOOR))
 cat(sprintf("p_adj < 0.05 (BH, non-same-site): %d\n",
             sum(p_adj_all < 0.05, na.rm = TRUE)))
 cat(sprintf("Emergence count distribution (per mutation):\n"))
@@ -1009,5 +1244,8 @@ cat(sprintf("  2 emergences:  %d mutations (%.1f%%)\n",
 cat(sprintf("  >=3 emergences: %d mutations (%.1f%%)\n",
             sum(emergence_counts >= 3),
             100 * sum(emergence_counts >= 3) / max(1, n_distinct_muts)))
+n_unreliable <- sum(emergence_counts < 2)
+cat(sprintf("  single-emergence (unreliable): %d mutations (%.1f%%)\n",
+            n_unreliable, 100 * n_unreliable / max(1, n_distinct_muts)))
 rm(p_adj_all, non_ss_idx)
 cat("=== DONE ===\n")
